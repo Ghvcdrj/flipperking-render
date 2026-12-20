@@ -1,0 +1,21 @@
+# Render Blueprint: бесплатный web-сервис во Франкфурте.
+# Торговля по умолчанию ВЫКЛЮЧЕНА (BOT_ENABLED=0): сначала проверяем /health и /status (доступ к Binance).
+services:
+  - type: web
+    name: flipperking-demo
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python3 -u cloud_runner.py"
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - key: BOT_ENABLED
+        value: "0"
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: BINANCE_TESTNET_API_KEY
+        sync: false
+      - key: BINANCE_TESTNET_API_SECRET
+        sync: false
