@@ -12,7 +12,7 @@ cloud_runner.py — обёртка для запуска FlipperKing (Binance De
                       краткое состояние пачки (без ключей).
        GET /logs    — последние строки лога бота (без ключей), до 200 строк.
        GET /        — то же, что /health.
-  2. Если BOT_ENABLED=1 — запускает flipper_king_testnet_maker.py как дочерний процесс
+  2. Если BOT_ENABLED=1 — запускает выбранного бота (BOT_SCRIPT) как дочерний процесс
      и следит за ним как локальный watchdog: перезапуск при падении или если
      heartbeat не обновлялся > 60 с. Коды 3/4/5 (нет ключей / ключи отклонены /
      Hedge Mode) — перезапуск не выполняется.
@@ -28,7 +28,12 @@ BINANCE_TESTNET_API_SECRET (или BINANCE_DEMO_API_KEY / BINANCE_DEMO_API_SECRE
 Переменные окружения:
   PORT                 порт HTTP (Render/Koyeb задают сами)
   BOT_ENABLED          1 = запускать торгового бота; иначе только health (по умолчанию 0)
-  BOT_ARGS             аргументы бота (по умолчанию как на боксе)
+  BOT_SCRIPT           flipper_king_hedge_ea.py (по умолчанию, FLIPPER KING EA Hedge, две стороны)
+                       или flipper_king_testnet_maker.py (прежний односторонний мейкер-бот)
+  BOT_ARGS             аргументы бота (по умолчанию зависят от BOT_SCRIPT)
+  FK_GRID_STEP, FK_ENTRY_MODE (maker|stop), FK_EXIT_MODE, FK_BASKET_TP, FK_LOT,
+  FK_MAX_POS_PER_SIDE, FK_MAX_DRAWDOWN, FK_DEPOSIT, FK_LEVERAGE — параметры Hedge EA
+                       (если BOT_ARGS не задан, значения берутся ботом из этих переменных)
   LOG_DIR              каталог логов/состояния (по умолчанию ./logs рядом с этим файлом)
   HEARTBEAT_STALE_SEC  порог устаревания heartbeat (по умолчанию 60)
   BINANCE_PROBE_SEC    период проверки доступности Binance (по умолчанию 300)
@@ -53,14 +58,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Deque, Dict, List, Optional
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BOT = os.path.join(HERE, "flipper_king_testnet_maker.py")
+ALLOWED_SCRIPTS = ("flipper_king_hedge_ea.py", "flipper_king_testnet_maker.py")
+BOT_SCRIPT = os.path.basename(os.environ.get("BOT_SCRIPT", "flipper_king_hedge_ea.py").strip() or "flipper_king_hedge_ea.py")
+BOT = os.path.join(HERE, BOT_SCRIPT)
 TZ5 = timezone(timedelta(hours=5))
-VERSION = "cloud_runner 1.0"
+VERSION = "cloud_runner 1.1"
 
-DEFAULT_ARGS = ("--symbol BTCUSDC --lot 0.01 --step 2.0 --reversal-pullback 1.5 "
-                "--emergency-stop 3.0 --max-positions 3 --deposit 100 --leverage 20 "
-                "--gate-fee stress")
-NO_RESTART_CODES = {3, 4, 5}
+DEFAULT_ARGS_BY_SCRIPT = {
+    "flipper_king_testnet_maker.py": ("--symbol BTCUSDC --lot 0.01 --step 2.0 --reversal-pullback 1.5 "
+                                      "--emergency-stop 3.0 --max-positions 3 --deposit 100 --leverage 20 "
+                                      "--gate-fee stress"),
+    # Hedge EA читает параметры из FK_* / значений по умолчанию: шаг 15, maker, TP пачки 0.15, защита -25
+    "flipper_king_hedge_ea.py": "",
+}
+DEFAULT_ARGS = DEFAULT_ARGS_BY_SCRIPT.get(BOT_SCRIPT, "")
+STATE_FILE_BY_SCRIPT = {
+    "flipper_king_testnet_maker.py": "flipperking_testnet_state.json",
+    "flipper_king_hedge_ea.py": "flipperking_hedge_state.json",
+}
+NO_RESTART_CODES = {3, 4, 5, 6, 7}   # 4 = в т.ч. Hedge Mode нельзя включить (-4068/-4067); 7 = защита депозита
 PROBES = {
     "demo_fapi": "https://demo-fapi.binance.com/fapi/v1/time",
     "testnet_fapi": "https://testnet.binancefuture.com/fapi/v1/time",
@@ -93,6 +109,8 @@ class Supervisor:
         self.restarts = 0
         self.last_exit: Optional[int] = None
         self.fatal: Optional[str] = None
+        if BOT_SCRIPT not in ALLOWED_SCRIPTS or not os.path.isfile(BOT):
+            self.fatal = "BOT_SCRIPT=%s не поддерживается (допустимо: %s)" % (BOT_SCRIPT, ", ".join(ALLOWED_SCRIPTS))
         self.events: Deque[str] = deque(maxlen=50)
         self.tail: Deque[str] = deque(maxlen=400)
         self.probe: Dict[str, dict] = {}
@@ -167,6 +185,9 @@ class Supervisor:
         if not self.enabled:
             self.event("BOT_ENABLED != 1: режим только health-check, торговый бот НЕ запускается")
             return
+        if self.fatal:
+            self.event(self.fatal)
+            return
         if not self.keys_present():
             self.fatal = "нет ключей BINANCE_TESTNET_API_KEY / BINANCE_TESTNET_API_SECRET в переменных окружения"
             self.event(self.fatal)
@@ -180,7 +201,7 @@ class Supervisor:
             if rc is not None:
                 self.last_exit = rc
                 if rc in NO_RESTART_CODES:
-                    self.fatal = "бот завершился с кодом %d (нет ключей / ключи отклонены / Hedge Mode), перезапуск не выполняется" % rc
+                    self.fatal = "бот завершился с кодом %d (нет ключей / ключи отклонены / Hedge Mode не включён / защита депозита), перезапуск не выполняется" % rc
                     self.event(self.fatal)
                     return
                 self.restarts += 1
@@ -229,12 +250,24 @@ class Supervisor:
 
     # ---------- статус ----------
     def bot_state(self) -> dict:
-        path = os.path.join(self.log_dir, "flipperking_testnet_state.json")
+        path = os.path.join(self.log_dir, STATE_FILE_BY_SCRIPT.get(BOT_SCRIPT, "flipperking_testnet_state.json"))
         try:
             with open(path, "r", encoding="utf-8") as f:
                 s = json.load(f)
         except Exception:  # noqa: BLE001
             return {}
+        if "sides" in s:
+            out = {"updated": s.get("updated"), "bid": s.get("bid"), "ask": s.get("ask"),
+                   "entry_mode": s.get("entry_mode"), "grid_step": s.get("grid_step"),
+                   "basket_tp": s.get("basket_tp"), "max_drawdown": s.get("max_drawdown"),
+                   "max_positions_per_side": s.get("max_positions_per_side"),
+                   "realized_run": s.get("realized_run"), "total_result": s.get("total_result")}
+            for ps in ("LONG", "SHORT"):
+                d = (s.get("sides") or {}).get(ps) or {}
+                out[ps] = {"positions": d.get("count"), "qty_open": d.get("qty_open"),
+                           "avg_entry": d.get("avg_entry"), "net": d.get("net"),
+                           "next_level": d.get("level"), "closing": d.get("closing")}
+            return out
         b = s.get("basket") or {}
         return {
             "updated": s.get("updated"),
@@ -273,6 +306,7 @@ class Supervisor:
             "time_utc5": now_str(),
             "host": socket.gethostname(),
             "mode": "trading" if self.enabled else "health_only",
+            "bot_script": BOT_SCRIPT,
             "bot_state": state,
             "healthy": healthy,
             "bot_pid": p.pid if running and p is not None else None,

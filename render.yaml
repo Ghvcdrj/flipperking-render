@@ -1,5 +1,7 @@
 # Render Blueprint: бесплатный web-сервис во Франкфурте.
 # Торговля по умолчанию ВЫКЛЮЧЕНА (BOT_ENABLED=0): сначала проверяем /health и /status (доступ к Binance).
+# BOT_SCRIPT выбирает бота: flipper_king_hedge_ea.py (копия FLIPPER KING EA, Hedge, две стороны) —
+# по умолчанию, или flipper_king_testnet_maker.py (прежний односторонний бот).
 services:
   - type: web
     name: flipperking-demo
@@ -13,6 +15,18 @@ services:
     envVars:
       - key: BOT_ENABLED
         value: "0"
+      - key: BOT_SCRIPT
+        value: "flipper_king_hedge_ea.py"
+      - key: FK_ENTRY_MODE
+        value: "maker"
+      - key: FK_GRID_STEP
+        value: "15"
+      - key: FK_BASKET_TP
+        value: "0.15"
+      - key: FK_LOT
+        value: "0.01"
+      - key: FK_MAX_DRAWDOWN
+        value: "-25"
       - key: PYTHON_VERSION
         value: "3.12.7"
       - key: BINANCE_TESTNET_API_KEY
